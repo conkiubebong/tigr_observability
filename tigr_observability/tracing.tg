@@ -1,0 +1,93 @@
+"""Per-request/task trace: wraps a tigr_scheduler task lifecycle
+(submit/admit -> lease -> run -> result/cancel) in a tigr_otel span tree.
+
+Built directly on tigr_otel's real Tracer/Span (otel._span): a TaskTrace
+holds the root span ("task.lifecycle") plus the current lease/run child, and
+advances it as the caller drives a real tigr_scheduler.Scheduler through the
+same states. Correlation ids (task_id, node_id, lease_id, attempt, fence) are
+recorded as span attributes exactly as tigr_otel stores them (str, via
+set_attribute), consistent with _span.tg's "parallel str/int lists" shape.
+
+No private prompts: this module records only the scheduler's own identifiers
+and WireError code/detail (common.md's Error shape). It has no field for a
+request/prompt body, structurally -- see logging.tg for the same discipline.
+"""
+
+from otel import Tracer, Span, STATUS_OK, STATUS_ERROR
+
+
+class TaskTrace:
+    """One task's trace: a root span plus the lease and run children."""
+    task_id: str
+    root: Span
+    lease_span: Span
+    run_span: Span
+    _has_lease: bool
+    _has_run: bool
+
+    def __init__(self, tracer: Tracer, task_id: str) -> None:
+        self.task_id = task_id
+        r: Span = tracer.start_span("task.lifecycle")
+        r.set_attribute("task_id", task_id)
+        self.root = r
+        self.lease_span = r
+        self.run_span = r
+        self._has_lease = False
+        self._has_run = False
+
+    def on_admit_rejected(self, code: str, detail: str) -> None:
+        """submit()/admit() returned a real WireError: no lease followed."""
+        self.root.set_attribute("error.code", code)
+        self.root.set_attribute("error.detail", detail)
+        self.root.set_status(STATUS_ERROR, code + "/" + detail)
+        self.root.end()
+
+    def on_lease(self, tracer: Tracer, node_id: str, lease_id: str, fence: int, attempt: int) -> None:
+        """A real tigr_scheduler Offer was granted (READY -> LEASED)."""
+        s: Span = tracer.start_span("task.lease", self.root)
+        s.set_attribute("task_id", self.task_id)
+        s.set_attribute("node_id", node_id)
+        s.set_attribute("lease_id", lease_id)
+        s.set_attribute("fence", str(fence))
+        s.set_attribute("attempt", str(attempt))
+        self.lease_span = s
+        self._has_lease = True
+
+    def on_run(self, tracer: Tracer) -> None:
+        """A real on_ack() matched the active lease (LEASED -> RUNNING)."""
+        if self._has_lease:
+            self.lease_span.set_status(STATUS_OK)
+            self.lease_span.end()
+        s: Span = tracer.start_span("task.run", self.root)
+        s.set_attribute("task_id", self.task_id)
+        self.run_span = s
+        self._has_run = True
+
+    def on_result(self, succeeded: bool, code: str, detail: str) -> None:
+        """A real on_result() accepted the task's terminal result."""
+        if self._has_run:
+            if succeeded:
+                self.run_span.set_status(STATUS_OK)
+            else:
+                self.run_span.set_attribute("error.code", code)
+                self.run_span.set_attribute("error.detail", detail)
+                self.run_span.set_status(STATUS_ERROR, code + "/" + detail)
+            self.run_span.end()
+        if succeeded:
+            self.root.set_status(STATUS_OK)
+        else:
+            self.root.set_attribute("error.code", code)
+            self.root.set_attribute("error.detail", detail)
+            self.root.set_status(STATUS_ERROR, code + "/" + detail)
+        self.root.end()
+
+    def on_cancel(self) -> None:
+        """A real cancel()/CANCEL_ACK ended the task before a result."""
+        if self._has_run:
+            self.run_span.set_status(STATUS_ERROR, "CANCELLED/request.cancel")
+            self.run_span.end()
+        elif self._has_lease:
+            self.lease_span.set_status(STATUS_ERROR, "CANCELLED/request.cancel")
+            self.lease_span.end()
+        self.root.set_status(STATUS_ERROR, "CANCELLED/request.cancel")
+        self.root.end()

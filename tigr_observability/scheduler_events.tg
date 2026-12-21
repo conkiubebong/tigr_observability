@@ -1,0 +1,78 @@
+"""Wires tigr_observability.metrics to real tigr_scheduler events: no
+synthetic numbers. Every function here reads a real tigr_scheduler object
+(AdmissionQueue, Placement, WireError, RetryDecision, NodeReport) and updates
+a MetricsRegistry from its actual fields.
+"""
+
+from tigr_observability.metrics import MetricsRegistry, KIND_COUNTER, KIND_GAUGE
+from tigr_wire.errors import WireError
+from tigr_scheduler.admission import AdmissionQueue
+from tigr_scheduler.placement import Placement
+from tigr_scheduler.retry import RetryDecision
+from tigr_scheduler.node import NodeReport
+from tigr_scheduler.quota import thermal_rank
+
+
+def record_admission(reg: MetricsRegistry, queue: AdmissionQueue) -> None:
+    """Queue depth (gauge) plus cumulative accept/reject (gauges mirroring
+    the queue's own running totals, so they are never double-counted)."""
+    reg.gauge_set("scheduler.queue_depth", queue.size())
+    reg.gauge_set("scheduler.admission.accepted_total", queue.admitted)
+    reg.gauge_set("scheduler.admission.rejected_total", queue.rejected)
+
+
+def record_placement(reg: MetricsRegistry, placement: Placement) -> None:
+    """Cache hit/miss from a real `choose()` Placement. A failed placement
+    (node_index < 0) made no cache decision: NOT_PROBED, not a silent miss."""
+    if placement.node_index < 0:
+        reg.mark_not_probed("scheduler.cache.decision", KIND_COUNTER)
+        return
+    if placement.cache_state == "HOT" or placement.cache_state == "WARM":
+        reg.counter_inc("scheduler.cache.hit")
+    else:
+        reg.counter_inc("scheduler.cache.miss")
+
+
+def record_admit_result(reg: MetricsRegistry, err: WireError) -> None:
+    """Quota-rejection counters from a real `admit()`/`choose()` WireError."""
+    if err.ok():
+        reg.counter_inc("scheduler.admit.accepted")
+        return
+    if err.code == "THERMAL":
+        reg.counter_inc("scheduler.quota.thermal_reject")
+    elif err.code == "NO_CAPACITY":
+        reg.counter_inc("scheduler.quota.capacity_reject")
+    elif err.code == "CAPABILITY_UNVERIFIED":
+        reg.counter_inc("scheduler.quota.capability_reject")
+    else:
+        reg.counter_inc("scheduler.quota.other_reject")
+
+
+def record_retry(reg: MetricsRegistry, decision: RetryDecision) -> None:
+    """Retry/exhaustion counters from a real `RetryPolicy.decide()` result."""
+    if decision.retry:
+        reg.counter_inc("scheduler.retry.count")
+    else:
+        reg.counter_inc("scheduler.retry.exhausted")
+    if decision.quarantine_node:
+        reg.counter_inc("scheduler.retry.quarantine")
+
+
+def record_node_thermal(reg: MetricsRegistry, node: NodeReport) -> None:
+    """Thermal rank gauge from a real NodeReport. A node that never received
+    `apply_telemetry` stays `thermal.status == "UNKNOWN"` (no real sensor
+    reading exists), which must read NOT_PROBED, never a 0 ("NONE") rank."""
+    if node.thermal.status == "UNKNOWN":
+        reg.mark_not_probed("node." + node.node_id + ".thermal_rank", KIND_GAUGE)
+        return
+    rank: int = thermal_rank(node.thermal.status)
+    reg.gauge_set("node." + node.node_id + ".thermal_rank", rank)
+
+
+def record_node_memory(reg: MetricsRegistry, node: NodeReport) -> None:
+    """Available-memory gauge from a real NodeReport. `-1` (UNKNOWN,
+    never probed) must read NOT_PROBED, never a 0-byte reading."""
+    if node.memory.available_bytes < 0:
+        reg.mark_not_probed("node." + node.node_id + ".mem_available_bytes", KIND_GAUGE)
+        return
+    reg.gauge_set("node." + node.node_id + ".mem_available_bytes", node.memory.available_bytes)

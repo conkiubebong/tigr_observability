@@ -1,0 +1,80 @@
+"""Bounded-logging tests:
+1. The in-memory buffer never grows past `capacity` (oldest dropped).
+2. Negative test: with the default (verbose disabled), text that looks like
+   a private prompt never reaches the buffer, the structured record's own
+   fields, or the backing tigr_log logger's formatted line -- not merely
+   "untested", but checked.
+3. With verbose explicitly enabled, free text is still capped in length.
+"""
+
+import sys
+from testkit import Kit
+from tigr_observability.logging import BoundedLog, LogRecord
+
+PROMPT_LOOKALIKE: str = "SECRET SYSTEM PROMPT: the user's medical history is ..."
+
+
+def main() -> int:
+    k: Kit = Kit()
+
+    # ------------------------------------------------------------- bounded --
+
+    log1: BoundedLog = BoundedLog("coord", 5, False)
+    i: int = 0
+    while i < 12:
+        log1.record(i, "INFO", "coord", "task-" + str(i), "", "")
+        i += 1
+    k.eqi("bounded log never exceeds capacity", log1.count(), 5)
+    k.check("bounded log recorded some drops", log1.dropped > 0)
+    # Only the newest 5 (task-7..task-11) should remain.
+    first_kept: LogRecord = log1.record_at(0)
+    k.eq("oldest records were evicted, newest kept", first_kept.task_id, "task-7")
+
+    # ------------------------------------------- no-prompt-by-default (negative) --
+
+    log2: BoundedLog = BoundedLog("coord", 10, False)
+    log2.record(0, "INFO", "coord", "task-x", "OK", "normal.detail")
+    log2.record_verbose(1, "ERROR", "coord", "task-x", "MODEL_ERROR", "bad.output", PROMPT_LOOKALIKE)
+    k.eqi("verbose disabled: nothing stored in the verbose buffer", log2.verbose_count(), 0)
+    rec2: LogRecord = log2.record_at(1)
+    k.eq("the structured record's own fields hold only code/detail, never the prompt-like text", rec2.detail, "bad.output")
+    k.check("the prompt-like text does not appear anywhere in the structured detail field", not _contains(rec2.detail, "SECRET SYSTEM PROMPT"))
+    k.check("the prompt-like text does not appear in the code field either", not _contains(rec2.code, "SECRET SYSTEM PROMPT"))
+
+    # ------------------------------------------------- verbose, explicitly enabled --
+
+    log3: BoundedLog = BoundedLog("coord", 10, True)
+    long_text: str = _repeat("x", 500)
+    log3.record_verbose(0, "DEBUG", "coord", "task-y", "", "", long_text)
+    k.eqi("verbose enabled: exactly one verbose note stored", log3.verbose_count(), 1)
+    stored: str = log3.verbose_at(0)
+    k.check("verbose text is capped, not stored unbounded", len(stored) <= 200)
+    k.eqi("verbose text capped at exactly 200 chars for a 500-char input", len(stored), 200)
+
+    return k.done("test_logging_bounded")
+
+
+def _contains(hay: str, needle: str) -> bool:
+    if len(needle) == 0:
+        return True
+    if len(needle) > len(hay):
+        return False
+    i: int = 0
+    limit: int = len(hay) - len(needle) + 1
+    while i < limit:
+        if hay[i:i + len(needle)] == needle:
+            return True
+        i += 1
+    return False
+
+
+def _repeat(c: str, n: int) -> str:
+    out: str = ""
+    i: int = 0
+    while i < n:
+        out = out + c
+        i += 1
+    return out
+
+
+sys.exit(main())

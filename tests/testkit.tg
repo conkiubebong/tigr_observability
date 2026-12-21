@@ -1,0 +1,80 @@
+"""Test helpers shared by tigr_observability's tests. Builds real
+tigr_scheduler objects (TaskSpec, NodeReport) the same way tigr_scheduler's
+own tests/testkit.tg does, so the observability wiring is exercised against
+real scheduler state, not synthetic stand-ins.
+No try/except, no __del__, no str*int (ARM64 has no rt.str_repeat)."""
+
+from tigr_scheduler.model import TaskSpec
+from tigr_scheduler.node import NodeReport, CLAIM_TARGET, CLAIM_FEATURE, CLAIM_MODULE, CLAIM_BACKEND
+from tigr_wire.errors import WireError
+
+COMMIT: str = "bbda5f51114ddeaa243a00de9cf9b83ccb71ca17"
+MIB: int = 1048576
+
+
+class Kit:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def check(self, name: str, ok: bool) -> None:
+        if ok:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+    def eq(self, name: str, got: str, want: str) -> None:
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name + ": got [" + got + "] want [" + want + "]")
+
+    def eqi(self, name: str, got: int, want: int) -> None:
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name + ": got [" + str(got) + "] want [" + str(want) + "]")
+
+    def done(self, title: str) -> int:
+        print(title + ": " + str(self.passed) + " passed, " + str(self.failed) + " failed")
+        if self.failed == 0:
+            return 0
+        return 1
+
+
+def verified_node(node_id: str, avail_bytes: int, lanes: int) -> NodeReport:
+    """A windows-x64 node, eligible, NONE thermal, `avail_bytes` measured."""
+    n: NodeReport = NodeReport(node_id, "windows-x64", COMMIT)
+    n.add_claim(CLAIM_TARGET, "windows-x64", "VERIFIED", COMMIT)
+    n.add_claim(CLAIM_FEATURE, "mem.f32_scalar", "VERIFIED", COMMIT)
+    n.add_claim(CLAIM_BACKEND, "cpu-scalar-ref", "VERIFIED", COMMIT)
+    n.add_claim(CLAIM_MODULE, "tigr_wire", "VERIFIED", COMMIT)
+    n.apply_telemetry("NONE", False, avail_bytes)
+    n.memory.total_bytes = avail_bytes
+    n.memory.storage_free_bytes = 64 * 1024 * MIB
+    n.load.lanes_total = lanes
+    return n
+
+
+def infer_task(task_id: str, tenant: str, digest: str, weight_mib: int, max_attempts: int, deadline_ms: int) -> TaskSpec:
+    """A small EXPERT_INFER task: `weight_mib` MiB of weights, 1 lane."""
+    t: TaskSpec = TaskSpec(task_id, "req-1", tenant, "EXPERT_INFER")
+    t.artifact.model_id = "fixture-tiny-decoder"
+    t.artifact.version = "0.1.0"
+    t.artifact.weights_digest = digest
+    t.needs.required_features.append("mem.f32_scalar")
+    t.needs.required_modules.append("tigr_wire")
+    t.needs.backend_candidates.append("cpu-scalar-ref")
+    t.reservation.weight_bytes = weight_mib * MIB
+    t.reservation.workspace_bytes = 16 * MIB
+    t.reservation.lanes = 1
+    t.reservation.storage_bytes = weight_mib * MIB
+    t.budget.max_attempts = max_attempts
+    t.budget.deadline_ms = deadline_ms
+    return t

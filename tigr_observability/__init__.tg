@@ -1,0 +1,14 @@
+"""tigr_observability: metrics, bounded structured logging and per-task
+tracing for a TANN cluster coordinator (tigr_scheduler), built on tigr_log
+(text logging) and tigr_otel (spans), not a reimplementation of either.
+
+Scope: wires real tigr_scheduler events (admission, placement, retry,
+quota, thermal/memory) into counters/gauges, wraps a real task lifecycle in
+a tigr_otel span tree, computes p50/p95/p99 latency from recorded durations,
+and keeps logging bounded with no prompt/body field by default.
+"""
+
+from tigr_observability.metrics import MetricsRegistry, LatencyWindow, STATUS_OK, STATUS_NOT_PROBED, STATUS_UNSUPPORTED, KIND_COUNTER, KIND_GAUGE
+from tigr_observability.tracing import TaskTrace
+from tigr_observability.logging import LogRecord, BoundedLog
+from tigr_observability.scheduler_events import record_admission, record_placement, record_admit_result, record_retry, record_node_thermal, record_node_memory

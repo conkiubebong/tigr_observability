@@ -1,0 +1,118 @@
+"""Bounded, structured logging on top of tigr_log.
+
+LogRecord is a closed set of scalar fields: timestamp, level, component,
+task_id, code, detail. There is NO field anywhere in this type, and no
+parameter anywhere in BoundedLog's default `record()` method, that can carry
+a prompt, a request/response body, or any other free-text payload. This is
+structural, not a runtime check: adding a "prompt" field would require
+editing this source file.
+
+A separate, explicitly-named `record_verbose()` method exists for the rare
+case an operator wants to attach short free text while debugging. It is
+gated by a constructor flag (`verbose_enabled`, default False) that must be
+turned on deliberately; even then the text is truncated to a small cap so a
+large request body still can't flow through unbounded. This mirrors
+AGENTS.md's "no secrets in repo" rule and the task's "no private prompts by
+default" invariant.
+
+The in-memory buffer is bounded at `capacity` records (oldest dropped), so a
+long-running coordinator cannot grow this log without bound.
+"""
+
+from tigr_log import Logger, get_logger
+
+VERBOSE_TEXT_CAP: int = 200
+
+
+class LogRecord:
+    """One structured log line. No free-text / prompt field exists here."""
+    ts_ns: int
+    level: str
+    component: str
+    task_id: str
+    code: str
+    detail: str
+
+    def __init__(self, ts_ns: int, level: str, component: str, task_id: str, code: str, detail: str) -> None:
+        self.ts_ns = ts_ns
+        self.level = level
+        self.component = component
+        self.task_id = task_id
+        self.code = code
+        self.detail = detail
+
+
+class BoundedLog:
+    """A bounded ring buffer of LogRecords, backed by a real tigr_log
+    Logger for text emission. `verbose_enabled` must be set True explicitly
+    before `record_verbose` stores anything."""
+    capacity: int
+    verbose_enabled: bool
+    dropped: int
+    logger: Logger
+    _records: list[LogRecord]
+    _verbose_texts: list[str]
+
+    def __init__(self, component: str, capacity: int, verbose_enabled: bool) -> None:
+        self.capacity = capacity
+        self.verbose_enabled = verbose_enabled
+        self.dropped = 0
+        self.logger = get_logger(component)
+        self._records = []
+        self._verbose_texts = []
+
+    def _evict_if_full(self) -> None:
+        if len(self._records) > self.capacity:
+            kept: list[LogRecord] = []
+            i: int = 1
+            while i < len(self._records):
+                kept.append(self._records[i])
+                i += 1
+            self._records = kept
+            self.dropped = self.dropped + 1
+
+    def record(self, ts_ns: int, level: str, component: str, task_id: str, code: str, detail: str) -> None:
+        """Record a structured line. There is no way to pass prompt/body
+        content through this call: it has no such parameter."""
+        r: LogRecord = LogRecord(ts_ns, level, component, task_id, code, detail)
+        self._records.append(r)
+        self._evict_if_full()
+        line: str = component + " task=" + task_id + " code=" + code + " detail=" + detail
+        if level == "ERROR":
+            self.logger.error(line)
+        elif level == "WARNING":
+            self.logger.warning(line)
+        else:
+            self.logger.info(line)
+
+    def record_verbose(self, ts_ns: int, level: str, component: str, task_id: str, code: str, detail: str, extra_text: str) -> None:
+        """Like `record`, plus a capped free-text note -- ONLY stored when
+        `verbose_enabled` was explicitly set at construction. With it False
+        (the default), `extra_text` is discarded: it never reaches the
+        buffer, the backing logger, or anywhere else."""
+        self.record(ts_ns, level, component, task_id, code, detail)
+        if not self.verbose_enabled:
+            return
+        capped: str = extra_text
+        if len(capped) > VERBOSE_TEXT_CAP:
+            capped = capped[0:VERBOSE_TEXT_CAP]
+        self._verbose_texts.append(capped)
+        if len(self._verbose_texts) > self.capacity:
+            kept2: list[str] = []
+            j: int = 1
+            while j < len(self._verbose_texts):
+                kept2.append(self._verbose_texts[j])
+                j += 1
+            self._verbose_texts = kept2
+
+    def count(self) -> int:
+        return len(self._records)
+
+    def verbose_count(self) -> int:
+        return len(self._verbose_texts)
+
+    def record_at(self, i: int) -> LogRecord:
+        return self._records[i]
+
+    def verbose_at(self, i: int) -> str:
+        return self._verbose_texts[i]

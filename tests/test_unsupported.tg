@@ -1,0 +1,33 @@
+"""UNSUPPORTED-not-silent-zero test: a metric this host's platform cannot
+produce at all (e.g. no GPU thermal sensor exists on this host's hardware
+class) must come back STATUS_UNSUPPORTED with a sentinel value, never a
+silent 0 that could be misread as "measured zero"."""
+
+import sys
+from testkit import Kit
+from tigr_observability.metrics import MetricsRegistry, STATUS_OK, STATUS_NOT_PROBED, STATUS_UNSUPPORTED, KIND_GAUGE
+
+
+def main() -> int:
+    k: Kit = Kit()
+    reg: MetricsRegistry = MetricsRegistry()
+
+    # No GPU exists on this host's hardware class: this is a hard platform
+    # fact, not "we haven't sampled it yet" (that would be NOT_PROBED).
+    reg.mark_unsupported("node.local.gpu_temp_celsius", KIND_GAUGE)
+
+    k.eq("gpu temp metric status is UNSUPPORTED", reg.status_of("node.local.gpu_temp_celsius"), STATUS_UNSUPPORTED)
+    k.check("UNSUPPORTED is not OK", reg.status_of("node.local.gpu_temp_celsius") != STATUS_OK)
+    k.check("UNSUPPORTED is not the same code as NOT_PROBED", reg.status_of("node.local.gpu_temp_celsius") != STATUS_NOT_PROBED)
+    k.eqi("the sentinel value is 0 but MUST NOT be read as a real 0C reading", reg.value_of("node.local.gpu_temp_celsius"), 0)
+
+    # A caller that only checks "value == 0" would wrongly conclude 0C.
+    # The honest reading requires checking status first -- demonstrate the
+    # correct read pattern here, and assert it gives the right answer.
+    is_silently_misreadable: bool = reg.value_of("node.local.gpu_temp_celsius") == 0 and reg.status_of("node.local.gpu_temp_celsius") == STATUS_OK
+    k.check("the value+status pair together never look like a genuine OK zero reading", not is_silently_misreadable)
+
+    return k.done("test_unsupported")
+
+
+sys.exit(main())

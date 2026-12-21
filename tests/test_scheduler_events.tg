@@ -1,0 +1,120 @@
+"""Metrics-from-real-scheduler-events test: every counter/gauge checked here
+is driven by an actual call into tigr_scheduler (AdmissionQueue.offer,
+choose(), admit(), RetryPolicy.decide(), a real NodeReport) -- none of the
+numbers are injected directly into the registry.
+
+Temporaries are bound to locals before being passed (constructor results,
+list literals), per the project's compiler workarounds."""
+
+import sys
+from testkit import Kit, verified_node, infer_task
+from tigr_scheduler import TaskSpec, AdmissionQueue, LeaseTable, QuotaPolicy, CostModel, NodeReport, RetryPolicy, RetryDecision
+from tigr_scheduler.placement import choose, Placement
+from tigr_scheduler.quota import admit, AdmitContext
+from tigr_wire.errors import WireError
+from tigr_observability.metrics import MetricsRegistry, STATUS_OK, STATUS_NOT_PROBED
+from tigr_observability.scheduler_events import record_admission, record_placement, record_admit_result, record_retry, record_node_thermal, record_node_memory
+
+
+def main() -> int:
+    k: Kit = Kit()
+    reg: MetricsRegistry = MetricsRegistry()
+
+    # --------------------------------------------- admission / queue depth --
+
+    q: AdmissionQueue = AdmissionQueue(3, 2)
+    e1: WireError = q.offer("t1", "tenant-a", 0, 0)
+    e2: WireError = q.offer("t2", "tenant-a", 0, 0)
+    e3: WireError = q.offer("t3", "tenant-a", 0, 0)
+    k.check("real offer 1 accepted", e1.ok())
+    k.check("real offer 2 accepted", e2.ok())
+    k.eq("real offer 3 rejected: tenant cap", e3.text(), "NO_CAPACITY/queue.tenant_full")
+    record_admission(reg, q)
+    k.eqi("queue_depth gauge reflects the real queue", reg.value_of("scheduler.queue_depth"), 2)
+    k.eqi("accepted_total reflects the real queue.admitted", reg.value_of("scheduler.admission.accepted_total"), 2)
+    k.eqi("rejected_total reflects the real queue.rejected", reg.value_of("scheduler.admission.rejected_total"), 1)
+
+    # --------------------------------------------------- cache hit / miss --
+
+    digest: str = "e2222222222222222222222222222222222222222222222222222222222222"[0:64]
+    table: LeaseTable = LeaseTable(1, 15000)
+    policy: QuotaPolicy = QuotaPolicy()
+    cost: CostModel = CostModel()
+    task: TaskSpec = infer_task("task-cache", "tenant-a", digest, 50, 1, 1000000000)
+    no_avoid: list[str] = []
+
+    node_absent: NodeReport = verified_node("worker-absent", 4 * 1024 * 1048576, 2)
+    nodes_absent: list[NodeReport] = [node_absent]
+    fail_absent: list[int] = [0]
+    p_miss: Placement = choose(task, nodes_absent, fail_absent, no_avoid, table, policy, cost)
+    k.check("real choose() admitted the ABSENT node", p_miss.node_index >= 0)
+    k.eq("real placement cache_state is ABSENT", p_miss.cache_state, "ABSENT")
+    record_placement(reg, p_miss)
+    k.eqi("one real cache miss recorded", reg.value_of("scheduler.cache.miss"), 1)
+
+    node_warm: NodeReport = verified_node("worker-warm", 4 * 1024 * 1048576, 2)
+    node_warm.set_cache(digest, "WARM", 0, 0, 50 * 1048576, 10)
+    nodes_warm: list[NodeReport] = [node_warm]
+    fail_warm: list[int] = [0]
+    p_hit: Placement = choose(task, nodes_warm, fail_warm, no_avoid, table, policy, cost)
+    k.check("real choose() admitted the WARM node", p_hit.node_index >= 0)
+    k.eq("real placement cache_state is WARM", p_hit.cache_state, "WARM")
+    record_placement(reg, p_hit)
+    k.eqi("one real cache hit recorded", reg.value_of("scheduler.cache.hit"), 1)
+
+    # --------------------------------------------------- quota rejections --
+
+    node_hot: NodeReport = verified_node("worker-hot", 4 * 1024 * 1048576, 2)
+    node_hot.apply_telemetry("CRITICAL", False, 4 * 1024 * 1048576)
+    ctx_hot: AdmitContext = AdmitContext(0, 0, 0, 0, 0)
+    e_thermal: WireError = admit(task, node_hot, ctx_hot, policy)
+    k.eq("real admit() refuses a CRITICAL-thermal node", e_thermal.code, "THERMAL")
+    record_admit_result(reg, e_thermal)
+    k.eqi("one real thermal rejection recorded", reg.value_of("scheduler.quota.thermal_reject"), 1)
+
+    node_tiny: NodeReport = verified_node("worker-tiny", 1048576, 2)  # 1 MiB available
+    ctx_tiny: AdmitContext = AdmitContext(0, 0, 0, 0, 0)
+    e_mem: WireError = admit(task, node_tiny, ctx_tiny, policy)
+    k.eq("real admit() refuses insufficient memory", e_mem.code, "NO_CAPACITY")
+    record_admit_result(reg, e_mem)
+    k.eqi("one real capacity rejection recorded", reg.value_of("scheduler.quota.capacity_reject"), 1)
+
+    ctx_ok: AdmitContext = AdmitContext(0, 0, 0, 0, 0)
+    e_ok: WireError = admit(task, node_warm, ctx_ok, policy)
+    k.check("real admit() accepts the warm, cool, roomy node", e_ok.ok())
+    record_admit_result(reg, e_ok)
+    k.eqi("one real admit acceptance recorded", reg.value_of("scheduler.admit.accepted"), 1)
+
+    # --------------------------------------------------------- retry counts --
+
+    rp: RetryPolicy = RetryPolicy(100, 2000, 0, 7)
+    d_retry: RetryDecision = rp.decide("NO_CAPACITY", "mem.reserve", 1, 3, 0, 1000000000, 0)
+    k.check("real RetryPolicy.decide() allows a retry here", d_retry.retry)
+    record_retry(reg, d_retry)
+    k.eqi("one real retry recorded", reg.value_of("scheduler.retry.count"), 1)
+
+    d_exhaust: RetryDecision = rp.decide("INTERNAL", "panic", 1, 3, 0, 1000000000, 1)
+    k.check("real RetryPolicy.decide() stops after one INTERNAL retry", not d_exhaust.retry)
+    k.check("real decision quarantines the node", d_exhaust.quarantine_node)
+    record_retry(reg, d_exhaust)
+    k.eqi("one real exhaustion recorded", reg.value_of("scheduler.retry.exhausted"), 1)
+    k.eqi("one real quarantine recorded", reg.value_of("scheduler.retry.quarantine"), 1)
+
+    # ------------------------------------------- thermal/memory NOT_PROBED --
+
+    node_fresh: NodeReport = NodeReport("worker-fresh", "windows-x64", "x")
+    k.eq("a freshly-built NodeReport starts thermal UNKNOWN", node_fresh.thermal.status, "UNKNOWN")
+    k.eqi("a freshly-built NodeReport starts memory UNKNOWN (-1)", node_fresh.memory.available_bytes, -1)
+    record_node_thermal(reg, node_fresh)
+    record_node_memory(reg, node_fresh)
+    k.eq("thermal metric is NOT_PROBED, not a fake 0 (NONE) rank", reg.status_of("node.worker-fresh.thermal_rank"), STATUS_NOT_PROBED)
+    k.eq("memory metric is NOT_PROBED, not a fake 0 bytes", reg.status_of("node.worker-fresh.mem_available_bytes"), STATUS_NOT_PROBED)
+
+    record_node_thermal(reg, node_hot)
+    k.eq("a real CRITICAL sample is OK, not NOT_PROBED", reg.status_of("node.worker-hot.thermal_rank"), STATUS_OK)
+    k.eqi("CRITICAL maps to the real thermal_rank() value 4", reg.value_of("node.worker-hot.thermal_rank"), 4)
+
+    return k.done("test_scheduler_events")
+
+
+sys.exit(main())

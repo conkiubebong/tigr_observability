@@ -1,0 +1,12 @@
+{
+  "name": "tigr_observability",
+  "description": "Metrics, bounded structured logging and per-task tracing for a TANN cluster coordinator, wiring real tigr_scheduler events into tigr_otel spans and counters/gauges.",
+  "summary": "Observability layer over tigr_scheduler, built on tigr_log and tigr_otel, not a reimplementation of either.",
+  "domain": "observability",
+  "use_when": "Trace a task's admit->lease->run->result lifecycle, record scheduler metrics (queue depth, cache hit/miss, quota rejections, retries), compute p50/p95/p99 latency, or log without leaking prompt content.",
+  "keywords": ["observability", "metrics", "tracing", "logging", "percentile", "scheduler"],
+  "imports": ["tigr_observability"],
+  "latest": "",
+  "versions": {},
+  "verified_targets": []
+}

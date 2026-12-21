@@ -1,0 +1,96 @@
+"""Trace-wraps-task-lifecycle test, driven by REAL tigr_scheduler objects
+(Scheduler, TaskSpec, NodeReport, LeaseIds) through submit -> dispatch
+(admit+lease) -> on_ack (run) -> on_result, and a second task through
+submit -> dispatch -> cancel. Assertions read the real otel Span objects
+TaskTrace produces (trace_id/span_id/parent_span_id, attributes, status,
+end_time_ns), not synthetic stand-ins.
+"""
+
+import sys
+from testkit import Kit, verified_node, infer_task
+from tigr_scheduler import TaskSpec, NodeReport, Scheduler, Offer, LeaseIds
+from tigr_wire.errors import WireError
+from otel import Tracer, STATUS_OK, STATUS_ERROR
+from tigr_observability.tracing import TaskTrace
+
+
+def ids_for(s: Scheduler, o: Offer) -> LeaseIds:
+    n: int = s.book.index_of(o.node_id)
+    return LeaseIds(o.task_id, o.lease_id, o.node_id, s.book.boots[n], o.attempt, o.fence, -1)
+
+
+def main() -> int:
+    k: Kit = Kit()
+    tracer: Tracer = Tracer("tigr_scheduler.coordinator")
+
+    s: Scheduler = Scheduler(1, 8, 8)
+    na: NodeReport = verified_node("worker-a", 4 * 1024 * 1048576, 4)
+    s.add_node(na, "boot-1")
+
+    digest: str = "d1111111111111111111111111111111111111111111111111111111111111"[0:64]
+    t1: TaskSpec = infer_task("task-1", "tenant-a", digest, 100, 2, 1000000000)
+
+    # ---- admit (submit) -----------------------------------------------
+    tr1: TaskTrace = TaskTrace(tracer, "task-1")
+    e_submit: WireError = s.submit(t1, 0)
+    k.check("real submit() accepted", e_submit.ok())
+
+    # ---- lease (dispatch) -----------------------------------------------
+    offers: list[Offer] = s.dispatch(0)
+    k.eqi("real dispatch() produced exactly one offer", len(offers), 1)
+    o1: Offer = offers[0]
+    tr1.on_lease(tracer, o1.node_id, o1.lease_id, o1.fence, o1.attempt)
+    k.eqi("lease span has task_id/node_id/lease_id/fence/attempt attrs", tr1.lease_span.attr_count(), 5)
+    k.eq("lease span attr 0 key", tr1.lease_span.attr_key(0), "task_id")
+    k.eq("lease span attr 1 value is the real node id", tr1.lease_span.attr_val(1), "worker-a")
+    k.eq("lease span shares the root's trace id", tr1.lease_span.context.trace_id, tr1.root.context.trace_id)
+    k.eq("lease span's parent is the root span id", tr1.lease_span.parent_span_id, tr1.root.context.span_id)
+
+    # ---- run (on_ack) -----------------------------------------------
+    ids1: LeaseIds = ids_for(s, o1)
+    e_ack: WireError = s.on_ack(ids1)
+    k.check("real on_ack() matched the active lease", e_ack.ok())
+    k.eq("scheduler state really moved to RUNNING", s.state_of("task-1"), "RUNNING")
+    tr1.on_run(tracer)
+    k.check("lease span ended with OK once run started", tr1.lease_span.status == STATUS_OK)
+    k.check("lease span has a real end_time_ns", tr1.lease_span.end_time_ns != 0)
+
+    # ---- result (on_result success) -----------------------------------
+    disp1: str = s.on_result(ids1, True, "", "", 100)
+    k.eq("real on_result() disposition is ACCEPTED", disp1, "ACCEPTED")
+    k.eq("scheduler state really moved to SUCCEEDED", s.state_of("task-1"), "SUCCEEDED")
+    tr1.on_result(True, "", "")
+    k.check("run span ended OK", tr1.run_span.status == STATUS_OK)
+    k.check("root span ended OK", tr1.root.status == STATUS_OK)
+    k.check("root span has a real end_time_ns", tr1.root.end_time_ns != 0)
+
+    # ---- a second task: admit -> lease -> cancel before any result ----
+    t2: TaskSpec = infer_task("task-2", "tenant-a", digest, 100, 2, 1000000000)
+    tr2: TaskTrace = TaskTrace(tracer, "task-2")
+    e_submit2: WireError = s.submit(t2, 0)
+    k.check("second real submit() accepted", e_submit2.ok())
+    offers2: list[Offer] = s.dispatch(0)
+    k.eqi("second real dispatch() produced one offer", len(offers2), 1)
+    o2: Offer = offers2[0]
+    tr2.on_lease(tracer, o2.node_id, o2.lease_id, o2.fence, o2.attempt)
+    e_cancel: WireError = s.cancel("task-2", 0, 5000)
+    k.check("real cancel() accepted (goes cancel_pending, task is LEASED)", e_cancel.ok())
+    k.eq("scheduler state really stays LEASED until a terminal event", s.state_of("task-2"), "LEASED")
+    tr2.on_cancel()
+    k.check("cancel ends the lease span as ERROR (no run started)", tr2.lease_span.status == STATUS_ERROR)
+    k.check("cancel ends the root span as ERROR too", tr2.root.status == STATUS_ERROR)
+
+    # ---- a rejected admit: no lease ever followed ----------------------
+    t3: TaskSpec = infer_task("task-3", "tenant-a", "", 100, 2, 1000000000)  # empty digest -> MALFORMED
+    tr3: TaskTrace = TaskTrace(tracer, "task-3")
+    e_submit3: WireError = s.submit(t3, 0)
+    k.check("a real malformed submit() is rejected", not e_submit3.ok())
+    tr3.on_admit_rejected(e_submit3.code, e_submit3.detail)
+    k.eq("rejected-admit span carries the real error code", tr3.root.attr_val(1), e_submit3.code)
+    k.check("rejected-admit span ends as ERROR", tr3.root.status == STATUS_ERROR)
+    k.check("a span never created beyond root for a rejected admit", tr3.lease_span.context.span_id == tr3.root.context.span_id)
+
+    return k.done("test_tracing")
+
+
+sys.exit(main())

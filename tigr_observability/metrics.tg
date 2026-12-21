@@ -1,0 +1,167 @@
+"""Metrics registry for Tigr cluster observability.
+
+Counters and gauges live in parallel scalar lists (not list[class]), the same
+pattern tigr_otel's Span/Tracer use, to stay cheap under the interpreter and
+avoid the per-field leak classes documented for 9+-field objects holding a
+list/class field (FOLLOWUP-notes.md #2).
+
+Every metric carries a `status` alongside its value:
+  - STATUS_OK: a real sample was recorded.
+  - STATUS_NOT_PROBED: no sample exists yet on this host (e.g. no thermal
+    sensor). The value is a sentinel (0), but callers must read `status`,
+    not just `value` -- a NOT_PROBED metric is not "zero", it is unknown.
+  - STATUS_UNSUPPORTED: the platform cannot produce this metric at all.
+This mirrors the Claim status pattern of contracts/v1/capability.md: evidence
+distinguishes "nothing observed" from "observed zero".
+"""
+
+STATUS_OK: str = "OK"
+STATUS_NOT_PROBED: str = "NOT_PROBED"
+STATUS_UNSUPPORTED: str = "UNSUPPORTED"
+
+KIND_COUNTER: str = "counter"
+KIND_GAUGE: str = "gauge"
+
+
+class MetricsRegistry:
+    """A flat table of named counters/gauges. Linear scan by name, fine at
+    the expected scale (tens of metric names per process)."""
+    _names: list[str]
+    _kinds: list[str]
+    _values: list[int]
+    _statuses: list[str]
+
+    def __init__(self) -> None:
+        self._names = []
+        self._kinds = []
+        self._values = []
+        self._statuses = []
+
+    def _index_of(self, name: str) -> int:
+        i: int = 0
+        while i < len(self._names):
+            if self._names[i] == name:
+                return i
+            i += 1
+        return -1
+
+    def _ensure(self, name: str, kind: str) -> int:
+        idx: int = self._index_of(name)
+        if idx >= 0:
+            return idx
+        self._names.append(name)
+        self._kinds.append(kind)
+        self._values.append(0)
+        self._statuses.append(STATUS_NOT_PROBED)
+        return len(self._names) - 1
+
+    def counter_inc(self, name: str, n: int = 1) -> None:
+        """Increment a counter by `n` (default 1). Marks it OK."""
+        idx: int = self._ensure(name, KIND_COUNTER)
+        self._values[idx] = self._values[idx] + n
+        self._statuses[idx] = STATUS_OK
+
+    def gauge_set(self, name: str, value: int) -> None:
+        """Set a gauge to `value`. Marks it OK."""
+        idx: int = self._ensure(name, KIND_GAUGE)
+        self._values[idx] = value
+        self._statuses[idx] = STATUS_OK
+
+    def mark_not_probed(self, name: str, kind: str) -> None:
+        """Record that `name` exists but has no real sample on this host."""
+        idx: int = self._ensure(name, kind)
+        self._statuses[idx] = STATUS_NOT_PROBED
+
+    def mark_unsupported(self, name: str, kind: str) -> None:
+        """Record that `name` cannot be collected on this platform at all."""
+        idx: int = self._ensure(name, kind)
+        self._statuses[idx] = STATUS_UNSUPPORTED
+
+    def value_of(self, name: str) -> int:
+        """Current value, or 0 if the metric was never touched."""
+        idx: int = self._index_of(name)
+        if idx < 0:
+            return 0
+        return self._values[idx]
+
+    def status_of(self, name: str) -> str:
+        """STATUS_OK / STATUS_NOT_PROBED / STATUS_UNSUPPORTED, or "" if the
+        name was never registered."""
+        idx: int = self._index_of(name)
+        if idx < 0:
+            return ""
+        return self._statuses[idx]
+
+    def kind_of(self, name: str) -> str:
+        idx: int = self._index_of(name)
+        if idx < 0:
+            return ""
+        return self._kinds[idx]
+
+    def count(self) -> int:
+        """Number of distinct metric names registered."""
+        return len(self._names)
+
+    def name_at(self, i: int) -> str:
+        return self._names[i]
+
+
+# --------------------------------------------------------------- latency --
+
+
+class LatencyWindow:
+    """A bounded ring buffer of recorded durations (ms), for p50/p95/p99.
+    Oldest samples are dropped once `capacity` is reached."""
+    capacity: int
+    _samples: list[int]
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self._samples = []
+
+    def record(self, duration_ms: int) -> None:
+        self._samples.append(duration_ms)
+        if len(self._samples) > self.capacity:
+            kept: list[int] = []
+            i: int = 1
+            while i < len(self._samples):
+                kept.append(self._samples[i])
+                i += 1
+            self._samples = kept
+
+    def count(self) -> int:
+        return len(self._samples)
+
+    def sorted_samples(self) -> list[int]:
+        """An owned, ascending-sorted copy (plain insertion sort; the window
+        is bounded and small, so O(n^2) is acceptable)."""
+        out: list[int] = []
+        i: int = 0
+        while i < len(self._samples):
+            out.append(self._samples[i])
+            i += 1
+        j: int = 1
+        while j < len(out):
+            key: int = out[j]
+            k: int = j - 1
+            while k >= 0 and out[k] > key:
+                out[k + 1] = out[k]
+                k -= 1
+            out[k + 1] = key
+            j += 1
+        return out
+
+    def percentile(self, p: int) -> int:
+        """Nearest-rank percentile (p in 0..100) over the recorded samples.
+        Returns -1 if there are no samples -- callers must treat that as
+        STATUS_NOT_PROBED, never display it as a 0 ms latency."""
+        n: int = len(self._samples)
+        if n == 0:
+            return -1
+        s: list[int] = self.sorted_samples()
+        idx: int = (p * n + 99) // 100 - 1
+        if idx < 0:
+            idx = 0
+        if idx >= n:
+            idx = n - 1
+        return s[idx]

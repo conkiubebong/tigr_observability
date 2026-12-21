@@ -1,0 +1,84 @@
+"""Metrics unit tests: counters/gauges, percentile vs hand-computed values,
+and UNSUPPORTED/NOT_PROBED-not-silent-zero."""
+
+import sys
+from tigr_observability.metrics import MetricsRegistry, LatencyWindow, STATUS_OK, STATUS_NOT_PROBED, STATUS_UNSUPPORTED, KIND_GAUGE
+from testkit import Kit
+
+
+def main() -> int:
+    k: Kit = Kit()
+
+    # ----------------------------------------------------- counters/gauges --
+
+    reg: MetricsRegistry = MetricsRegistry()
+    reg.counter_inc("x.count")
+    reg.counter_inc("x.count", 4)
+    k.eqi("counter accumulates", reg.value_of("x.count"), 5)
+    k.eq("counter status OK", reg.status_of("x.count"), STATUS_OK)
+
+    reg.gauge_set("x.gauge", 7)
+    reg.gauge_set("x.gauge", 9)
+    k.eqi("gauge overwrites", reg.value_of("x.gauge"), 9)
+
+    k.eqi("value_of unknown metric is 0", reg.value_of("never.touched"), 0)
+    k.eq("status_of unknown metric is empty", reg.status_of("never.touched"), "")
+
+    # ------------------------------------------------- UNSUPPORTED / NOT_PROBED --
+
+    reg.mark_not_probed("sensor.missing", KIND_GAUGE)
+    k.eq("not_probed status", reg.status_of("sensor.missing"), STATUS_NOT_PROBED)
+    k.eqi("not_probed value stays sentinel 0, not a real zero reading", reg.value_of("sensor.missing"), 0)
+
+    reg.mark_unsupported("platform.gpu_temp", KIND_GAUGE)
+    k.eq("unsupported status", reg.status_of("platform.gpu_temp"), STATUS_UNSUPPORTED)
+    k.check("unsupported is distinguishable from OK", reg.status_of("platform.gpu_temp") != STATUS_OK)
+
+    # A metric that was OK then later re-probed stays OK (normal lifecycle).
+    reg.gauge_set("flaky", 3)
+    reg.gauge_set("flaky", 5)
+    k.eq("re-probed metric is OK, not NOT_PROBED", reg.status_of("flaky"), STATUS_OK)
+
+    # ----------------------------------------------------------- percentiles --
+
+    w1: LatencyWindow = LatencyWindow(1000)
+    durs1: list[int] = [100, 10, 50, 20, 90, 30, 80, 40, 70, 60]
+    i1: int = 0
+    while i1 < len(durs1):
+        w1.record(durs1[i1])
+        i1 += 1
+    # sorted: 10 20 30 40 50 60 70 80 90 100 (n=10)
+    k.eqi("p50 hand-computed (5th of 10 ascending = 50)", w1.percentile(50), 50)
+    k.eqi("p95 hand-computed (10th of 10 ascending = 100)", w1.percentile(95), 100)
+    k.eqi("p99 hand-computed (10th of 10 ascending = 100)", w1.percentile(99), 100)
+
+    w2: LatencyWindow = LatencyWindow(1000)
+    durs2: list[int] = [40, 10, 30, 20]
+    i2: int = 0
+    while i2 < len(durs2):
+        w2.record(durs2[i2])
+        i2 += 1
+    # sorted: 10 20 30 40 (n=4): p50 -> ceil(0.5*4)=2nd=20; p95 -> ceil(3.8)=4th=40
+    k.eqi("p50 hand-computed n=4", w2.percentile(50), 20)
+    k.eqi("p95 hand-computed n=4", w2.percentile(95), 40)
+
+    # No samples at all: UNSUPPORTED/NOT_PROBED territory, never a fake 0ms.
+    w3: LatencyWindow = LatencyWindow(10)
+    k.eqi("percentile on empty window is sentinel -1, not 0", w3.percentile(50), -1)
+
+    # Bounded: never exceeds capacity.
+    w4: LatencyWindow = LatencyWindow(3)
+    j4: int = 0
+    while j4 < 50:
+        w4.record(j4)
+        j4 += 1
+    k.eqi("latency window stays bounded at capacity", w4.count(), 3)
+    # Only the most recent 3 (47,48,49) should remain.
+    s4: list[int] = w4.sorted_samples()
+    k.eqi("bounded window kept the newest samples (min)", s4[0], 47)
+    k.eqi("bounded window kept the newest samples (max)", s4[2], 49)
+
+    return k.done("test_metrics")
+
+
+sys.exit(main())
