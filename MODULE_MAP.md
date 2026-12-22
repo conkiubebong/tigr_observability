@@ -1,6 +1,6 @@
 # Module map
 
-Distribution `tigr_observability`. Original code; no upstream port. Built on
+Distribution `tigr_observability`. Original code (MIT OR Apache-2.0, see tigr_observability/LICENSE-MIT and tigr_observability/LICENSE-APACHE); no upstream port. Built on
 two existing modules read as real, exact dependencies rather than guessed:
 `tigr_log` v0.2.0 (text logging) and `tigr_otel` v0.2.1 (OTLP spans). It adds
 what neither covers: metrics (counters/gauges), p50/p95/p99 percentile

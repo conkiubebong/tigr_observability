@@ -58,3 +58,7 @@ even after the real `Span` was ended. This module does not patch
 `tigr_otel` (read-only dependency); `TaskTrace`'s tests assert against the
 real `Span` objects directly, which is where the correct state actually
 lives. OTLP export of ended/errored spans needs a fix in `tigr_otel` itself.
+
+## License
+
+Licensed under either of the MIT License ([tigr_observability/LICENSE-MIT](tigr_observability/LICENSE-MIT)) or the Apache License, Version 2.0 ([tigr_observability/LICENSE-APACHE](tigr_observability/LICENSE-APACHE)), at your option (MIT OR Apache-2.0).
