@@ -1,3 +1,7 @@
 out/
 __tgcache__/
 work/
+planning/
+modules/
+*.exe
+*.zip
