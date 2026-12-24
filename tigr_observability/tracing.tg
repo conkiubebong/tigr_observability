@@ -13,11 +13,23 @@ and WireError code/detail (common.md's Error shape). It has no field for a
 request/prompt body, structurally -- see logging.tg for the same discipline.
 """
 
-from otel import Tracer, Span, STATUS_OK, STATUS_ERROR
+from otel import Tracer, Span, SpanContext, STATUS_OK, STATUS_ERROR
+
+
+def _placeholder(root: Span, task_id: str) -> Span:
+    """A stand-in for a child that has not started: its own Span object
+    carrying the root's name, ids, start time and task_id attribute. It is
+    not recorded by the Tracer and does not follow later root changes."""
+    ctx: SpanContext = SpanContext(root.context.trace_id, root.context.span_id)
+    s: Span = Span(root.name, ctx, "", root.start_time_ns)
+    s.set_attribute("task_id", task_id)
+    return s
 
 
 class TaskTrace:
-    """One task's trace: a root span plus the lease and run children."""
+    """One task's trace: a root span plus the lease and run children.
+    Until on_lease/on_run, lease_span/run_span are placeholders that share
+    the root's ids (see _placeholder), never the root object itself."""
     task_id: str
     root: Span
     lease_span: Span
@@ -29,9 +41,9 @@ class TaskTrace:
         self.task_id = task_id
         r: Span = tracer.start_span("task.lifecycle")
         r.set_attribute("task_id", task_id)
+        self.lease_span = _placeholder(r, task_id)
+        self.run_span = _placeholder(r, task_id)
         self.root = r
-        self.lease_span = r
-        self.run_span = r
         self._has_lease = False
         self._has_run = False
 

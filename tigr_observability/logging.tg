@@ -52,6 +52,8 @@ class BoundedLog:
     logger: Logger
     _records: list[LogRecord]
     _verbose_texts: list[str]
+    _head: int
+    _verbose_head: int
 
     def __init__(self, component: str, capacity: int, verbose_enabled: bool) -> None:
         self.capacity = capacity
@@ -60,23 +62,23 @@ class BoundedLog:
         self.logger = get_logger(component)
         self._records = []
         self._verbose_texts = []
+        self._head = 0
+        self._verbose_head = 0
 
-    def _evict_if_full(self) -> None:
-        if len(self._records) > self.capacity:
-            kept: list[LogRecord] = []
-            i: int = 1
-            while i < len(self._records):
-                kept.append(self._records[i])
-                i += 1
-            self._records = kept
-            self.dropped = self.dropped + 1
+    def _store(self, ts_ns: int, level: str, component: str, task_id: str, code: str, detail: str) -> None:
+        """Ring-buffer insert: once full, overwrite the oldest slot."""
+        if len(self._records) < self.capacity:
+            self._records.append(LogRecord(ts_ns, level, component, task_id, code, detail))
+            return
+        self.dropped = self.dropped + 1
+        if self.capacity > 0:
+            self._records[self._head] = LogRecord(ts_ns, level, component, task_id, code, detail)
+            self._head = (self._head + 1) % self.capacity
 
     def record(self, ts_ns: int, level: str, component: str, task_id: str, code: str, detail: str) -> None:
         """Record a structured line. There is no way to pass prompt/body
         content through this call: it has no such parameter."""
-        r: LogRecord = LogRecord(ts_ns, level, component, task_id, code, detail)
-        self._records.append(r)
-        self._evict_if_full()
+        self._store(ts_ns, level, component, task_id, code, detail)
         line: str = component + " task=" + task_id + " code=" + code + " detail=" + detail
         if level == "ERROR":
             self.logger.error(line)
@@ -96,14 +98,11 @@ class BoundedLog:
         capped: str = extra_text
         if len(capped) > VERBOSE_TEXT_CAP:
             capped = capped[0:VERBOSE_TEXT_CAP]
-        self._verbose_texts.append(capped)
-        if len(self._verbose_texts) > self.capacity:
-            kept2: list[str] = []
-            j: int = 1
-            while j < len(self._verbose_texts):
-                kept2.append(self._verbose_texts[j])
-                j += 1
-            self._verbose_texts = kept2
+        if len(self._verbose_texts) < self.capacity:
+            self._verbose_texts.append(capped)
+        elif self.capacity > 0:
+            self._verbose_texts[self._verbose_head] = capped
+            self._verbose_head = (self._verbose_head + 1) % self.capacity
 
     def count(self) -> int:
         return len(self._records)
@@ -112,7 +111,24 @@ class BoundedLog:
         return len(self._verbose_texts)
 
     def record_at(self, i: int) -> LogRecord:
-        return self._records[i]
+        """A copy of the i-th record, oldest first."""
+        k: int = self._slot(i, self._head, len(self._records))
+        ts_ns: int = self._records[k].ts_ns
+        level: str = self._records[k].level
+        component: str = self._records[k].component
+        task_id: str = self._records[k].task_id
+        code: str = self._records[k].code
+        detail: str = self._records[k].detail
+        return LogRecord(ts_ns, level, component, task_id, code, detail)
 
     def verbose_at(self, i: int) -> str:
-        return self._verbose_texts[i]
+        """The i-th stored verbose note, oldest first."""
+        k: int = self._slot(i, self._verbose_head, len(self._verbose_texts))
+        return self._verbose_texts[k]
+
+    def _slot(self, i: int, head: int, n: int) -> int:
+        """Buffer index of the i-th oldest entry; negative i counts from the
+        newest, and an out-of-range i stays out of range."""
+        if i < -n or i >= n:
+            return i
+        return (head + i + n) % n

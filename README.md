@@ -59,6 +59,16 @@ even after the real `Span` was ended. This module does not patch
 real `Span` objects directly, which is where the correct state actually
 lives. OTLP export of ended/errored spans needs a fix in `tigr_otel` itself.
 
+## Known leak (DaoMai 0.2.41)
+
+In native builds every `otel.Span` leaks. DaoMai 0.2.41 never frees an object
+that has 9 or more fields when one of them is class-typed, and `tigr_otel`'s
+`Span` has 11 fields. `tests/test_tracing.tg` ends with `live=124` under
+`--mem-stats`; the same test built against a copy of `tigr_otel` with an
+8-field `Span` ends with `live=0`. The placeholder `lease_span`/`run_span`
+objects that `--strict` requires add to the count until this is fixed. No
+release is published while this stands.
+
 ## License
 
 Licensed under either of the MIT License ([tigr_observability/LICENSE-MIT](tigr_observability/LICENSE-MIT)) or the Apache License, Version 2.0 ([tigr_observability/LICENSE-APACHE](tigr_observability/LICENSE-APACHE)), at your option (MIT OR Apache-2.0).

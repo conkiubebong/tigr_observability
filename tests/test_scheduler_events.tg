@@ -80,7 +80,7 @@ def main() -> int:
     k.eqi("one real capacity rejection recorded", reg.value_of("scheduler.quota.capacity_reject"), 1)
 
     ctx_ok: AdmitContext = AdmitContext(0, 0, 0, 0, 0)
-    e_ok: WireError = admit(task, node_warm, ctx_ok, policy)
+    e_ok: WireError = admit(task, nodes_warm[0], ctx_ok, policy)
     k.check("real admit() accepts the warm, cool, roomy node", e_ok.ok())
     record_admit_result(reg, e_ok)
     k.eqi("one real admit acceptance recorded", reg.value_of("scheduler.admit.accepted"), 1)

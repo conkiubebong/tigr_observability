@@ -30,6 +30,24 @@ def main() -> int:
     first_kept: LogRecord = log1.record_at(0)
     k.eq("oldest records were evicted, newest kept", first_kept.task_id, "task-7")
 
+    last_kept: LogRecord = log1.record_at(4)
+    k.eq("records stay oldest-first after wrapping", last_kept.task_id, "task-11")
+    k.eqi("every evicted record is counted", log1.dropped, 7)
+
+    ring: BoundedLog = BoundedLog("coord", 3, True)
+    n: int = 0
+    while n < 8:
+        ring.record_verbose(n, "DEBUG", "coord", "task-" + str(n), "", "", "note-" + str(n))
+        n += 1
+    k.eq("verbose notes stay oldest-first after wrapping", ring.verbose_at(0), "note-5")
+    k.eq("newest verbose note is last", ring.verbose_at(2), "note-7")
+
+    empty: BoundedLog = BoundedLog("coord", 0, True)
+    empty.record_verbose(0, "DEBUG", "coord", "task-z", "", "", "note")
+    k.eqi("capacity 0 keeps no record", empty.count(), 0)
+    k.eqi("capacity 0 keeps no verbose note", empty.verbose_count(), 0)
+    k.eqi("capacity 0 counts the drop", empty.dropped, 1)
+
     # ------------------------------------------- no-prompt-by-default (negative) --
 
     log2: BoundedLog = BoundedLog("coord", 10, False)
