@@ -27,26 +27,37 @@ and `tigr_otel` (OTLP spans) rather than reimplementing either.
   method, gated by an explicit constructor flag (`verbose_enabled`, default
   `False`) and a length cap, is the only way to attach free text at all.
 
+## Install
+
+```
+daomai install tigr_observability
+```
+
 ## Dependencies (read-only)
 
 - `tigr_log` v0.2.0: `Logger`, `get_logger` (text emission backend for
   `BoundedLog`).
-- `tigr_otel` v0.2.1: `Tracer`, `Span`, `STATUS_OK`, `STATUS_ERROR` (span
+- `tigr_otel` v0.2.2: `Tracer`, `Span`, `STATUS_OK`, `STATUS_ERROR` (span
   creation/attributes/status/end; OTLP export exists but is not used by this
   module -- see the gaps section below).
-- `tigr_wire` (`tigr_wire.errors.WireError`) and `tigr_scheduler` (real
-  scheduler state), both consumed read-only through their public APIs.
+- `tigr_wire` v0.1.0 (`tigr_wire.errors.WireError`) and `tigr_scheduler`
+  v0.1.0 (real scheduler state), both consumed read-only through their public
+  APIs.
+
+Native builds need DaoMai 0.2.42 or later: 0.2.41 leaks every `otel.Span`.
 
 ## Tests
 
 ```
-daomai run --path . --path tests --path E:\github\tigr_wire --path E:\github\tigr_scheduler --path E:\github\tigr_modelcache --path E:\github\tigr_modelcache\module --path E:\github\tigr_log --path E:\github\tigr_otel tests/test_metrics.tg
-daomai run --path . --path tests --path E:\github\tigr_wire --path E:\github\tigr_scheduler --path E:\github\tigr_modelcache --path E:\github\tigr_modelcache\module --path E:\github\tigr_log --path E:\github\tigr_otel tests/test_tracing.tg
-daomai run --path . --path tests --path E:\github\tigr_wire --path E:\github\tigr_scheduler --path E:\github\tigr_modelcache --path E:\github\tigr_modelcache\module --path E:\github\tigr_log --path E:\github\tigr_otel tests/test_scheduler_events.tg
-daomai run --path . --path tests --path E:\github\tigr_wire --path E:\github\tigr_scheduler --path E:\github\tigr_modelcache --path E:\github\tigr_modelcache\module --path E:\github\tigr_log --path E:\github\tigr_otel tests/test_logging_bounded.tg
-daomai run --path . --path tests --path E:\github\tigr_wire --path E:\github\tigr_scheduler --path E:\github\tigr_modelcache --path E:\github\tigr_modelcache\module --path E:\github\tigr_log --path E:\github\tigr_otel tests/test_unsupported.tg
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1
 ```
 
+Runs each test in the interpreter and as a strict native build on windows-x64
+or linux-x64. Dependencies are looked up beside this checkout and cloned there
+when missing. On Windows each native test must end with zero live blocks. On
+Linux the leak gate does not run (binaries lack `--mem-stats`), and neither does
+the interpreter pass of the two tests that need `@extern` (tracing and bounded
+logging); their native builds run.
 ## Known gap
 
 `tigr_otel`'s `Span.end()`/`set_status()` mutate the `Span` object returned
@@ -58,16 +69,6 @@ even after the real `Span` was ended. This module does not patch
 `tigr_otel` (read-only dependency); `TaskTrace`'s tests assert against the
 real `Span` objects directly, which is where the correct state actually
 lives. OTLP export of ended/errored spans needs a fix in `tigr_otel` itself.
-
-## Known leak (DaoMai 0.2.41)
-
-In native builds every `otel.Span` leaks. DaoMai 0.2.41 never frees an object
-that has 9 or more fields when one of them is class-typed, and `tigr_otel`'s
-`Span` has 11 fields. `tests/test_tracing.tg` ends with `live=124` under
-`--mem-stats`; the same test built against a copy of `tigr_otel` with an
-8-field `Span` ends with `live=0`. The placeholder `lease_span`/`run_span`
-objects that `--strict` requires add to the count until this is fixed. No
-release is published while this stands.
 
 ## License
 

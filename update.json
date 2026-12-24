@@ -6,7 +6,23 @@
   "use_when": "Trace a task's admit->lease->run->result lifecycle, record scheduler metrics (queue depth, cache hit/miss, quota rejections, retries), compute p50/p95/p99 latency, or log without leaking prompt content.",
   "keywords": ["observability", "metrics", "tracing", "logging", "percentile", "scheduler"],
   "imports": ["tigr_observability"],
-  "latest": "",
-  "versions": {},
-  "verified_targets": []
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_observability/releases/download/v0.1.0/tigr_observability-v0.1.0.zip",
+      "sha256": "7bd3d79ec808d5a01ff707bdef68d66d17f9d7d61ad2dd37a1c3974e0d2d149e",
+      "date": "2026-12-24",
+      "dependencies": {
+        "tigr_wire": "v0.1.0",
+        "tigr_scheduler": "v0.1.0",
+        "tigr_log": "v0.2.0",
+        "tigr_otel": "v0.2.2"
+      },
+      "toolchain": "DaoMai 0.2.42"
+    }
+  },
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
 }
